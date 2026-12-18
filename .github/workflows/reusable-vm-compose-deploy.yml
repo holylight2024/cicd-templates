@@ -54,19 +54,19 @@ on:
         default: 10
     secrets:
       HOST:
-        required: true
+        required: false
       PORT:
         required: false
       USERNAME:
-        required: true
+        required: false
       SSH_KEY:
-        required: true
+        required: false
       SSH_HOST_FINGERPRINT:
         required: false
       PROJECT_PATH:
-        required: true
+        required: false
       GHCR_TOKEN:
-        required: true
+        required: false
 
 permissions:
   contents: read

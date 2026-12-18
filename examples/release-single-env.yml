@@ -42,14 +42,7 @@ jobs:
       image_env_var: IMAGE
       persist_in_dotenv: false
       services: app
-    secrets:
-      HOST: ${{ secrets.HOST }}
-      PORT: ${{ secrets.PORT }}
-      USERNAME: ${{ secrets.USERNAME }}
-      SSH_KEY: ${{ secrets.SSH_KEY }}
-      SSH_HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
-      PROJECT_PATH: ${{ secrets.PROJECT_PATH }}
-      GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
+    secrets: inherit
 
   cleanup:
     needs: deploy
