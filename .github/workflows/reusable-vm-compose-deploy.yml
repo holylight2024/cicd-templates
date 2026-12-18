@@ -1,0 +1,275 @@
+name: Reusable VM Docker Compose Deploy
+
+on:
+  workflow_call:
+    inputs:
+      environment_name:
+        description: 'GitHub Environment name (e.g. production, development)'
+        required: false
+        type: string
+        default: 'production'
+      ref:
+        description: 'Git ref to check out compose file from'
+        required: false
+        type: string
+        default: 'main'
+      compose_file:
+        description: 'Path to Docker Compose file in caller repository'
+        required: false
+        type: string
+        default: 'docker-compose.yml'
+      image_ref:
+        description: 'Image reference or tag value to deploy (e.g. ghcr.io/owner/app@sha256:... or sha-1234567)'
+        required: true
+        type: string
+      image_env_var:
+        description: 'Environment variable name referenced in docker-compose.yml (e.g. IMAGE, IMAGE_TAG, APP_IMAGE)'
+        required: false
+        type: string
+        default: 'IMAGE'
+      persist_in_dotenv:
+        description: 'Atomically persist image_env_var into server .env file (true for dotenv-driven compose files)'
+        required: false
+        type: boolean
+        default: false
+      services:
+        description: 'Optional space-separated compose service names (empty = all services)'
+        required: false
+        type: string
+        default: ''
+      wait_timeout:
+        description: 'Healthcheck wait timeout in seconds for docker compose up --wait'
+        required: false
+        type: number
+        default: 90
+      prune_until:
+        description: 'Filter passed to docker image prune -f --filter until=<value>'
+        required: false
+        type: string
+        default: '24h'
+      timeout_minutes:
+        description: 'Job timeout in minutes'
+        required: false
+        type: number
+        default: 10
+    secrets:
+      HOST:
+        required: true
+      PORT:
+        required: false
+      USERNAME:
+        required: true
+      SSH_KEY:
+        required: true
+      SSH_HOST_FINGERPRINT:
+        required: false
+      PROJECT_PATH:
+        required: true
+      GHCR_TOKEN:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: Deploy VM (${{ inputs.environment_name }})
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment_name }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    concurrency:
+      group: vm-deploy-${{ github.repository }}-${{ inputs.environment_name }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+
+    steps:
+      - name: Validate deployment inputs
+        shell: bash
+        env:
+          IMAGE_REF: ${{ inputs.image_ref }}
+          IMAGE_ENV_VAR: ${{ inputs.image_env_var }}
+          SERVICES: ${{ inputs.services }}
+          PRUNE_UNTIL: ${{ inputs.prune_until }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$IMAGE_REF" =~ ^[A-Za-z0-9./:@_-]+$ ]]; then
+            echo "::error::Invalid image_ref format: $IMAGE_REF"
+            exit 1
+          fi
+          if [[ ! "$IMAGE_ENV_VAR" =~ ^[A-Z_][A-Z0-9_]*$ ]]; then
+            echo "::error::Invalid image_env_var name: $IMAGE_ENV_VAR"
+            exit 1
+          fi
+          if [[ -n "$SERVICES" && ! "$SERVICES" =~ ^[A-Za-z0-9._\ -]+$ ]]; then
+            echo "::error::Invalid services list: $SERVICES"
+            exit 1
+          fi
+          if [[ ! "$PRUNE_UNTIL" =~ ^[0-9]+[smh]$ ]]; then
+            echo "::error::Invalid prune_until duration: $PRUNE_UNTIL"
+            exit 1
+          fi
+
+      - name: Checkout compose file
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Upload docker-compose file to run-scoped temp directory
+        uses: appleboy/scp-action@ff85246acaad7bdce478db94a363cd2bf7c90345 # v1
+        with:
+          host: ${{ secrets.HOST }}
+          username: ${{ secrets.USERNAME }}
+          key: ${{ secrets.SSH_KEY }}
+          port: ${{ secrets.PORT || '22' }}
+          fingerprint: ${{ secrets.SSH_HOST_FINGERPRINT }}
+          source: ${{ inputs.compose_file }}
+          target: /tmp/deploy-${{ github.run_id }}-${{ github.run_attempt }}
+          strip_components: 0
+
+      - name: Deploy with lock, health wait, failure logs, and automatic rollback
+        uses: appleboy/ssh-action@2ead5e36573f08b82fbfce1504f1a4b05a647c6f # v1.2.2
+        env:
+          PROJECT_PATH: ${{ secrets.PROJECT_PATH }}
+          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
+          GHCR_USERNAME: ${{ github.repository_owner }}
+          UPLOAD_DIR: /tmp/deploy-${{ github.run_id }}-${{ github.run_attempt }}
+          COMPOSE_SRC: ${{ inputs.compose_file }}
+          IMAGE_REF: ${{ inputs.image_ref }}
+          IMAGE_ENV_VAR: ${{ inputs.image_env_var }}
+          PERSIST_DOTENV: ${{ inputs.persist_in_dotenv }}
+          SERVICES: ${{ inputs.services }}
+          WAIT_TIMEOUT: ${{ inputs.wait_timeout }}
+          PRUNE_UNTIL: ${{ inputs.prune_until }}
+        with:
+          host: ${{ secrets.HOST }}
+          username: ${{ secrets.USERNAME }}
+          key: ${{ secrets.SSH_KEY }}
+          port: ${{ secrets.PORT || '22' }}
+          fingerprint: ${{ secrets.SSH_HOST_FINGERPRINT }}
+          command_timeout: 5m
+          envs: PROJECT_PATH,GHCR_TOKEN,GHCR_USERNAME,UPLOAD_DIR,COMPOSE_SRC,IMAGE_REF,IMAGE_ENV_VAR,PERSIST_DOTENV,SERVICES,WAIT_TIMEOUT,PRUNE_UNTIL
+          script: |
+            set -euo pipefail
+
+            cleanup() {
+              docker logout ghcr.io >/dev/null 2>&1 || true
+              rm -rf "$UPLOAD_DIR"
+            }
+            trap cleanup EXIT
+
+            if [ -z "$PROJECT_PATH" ] || [ ! -d "$PROJECT_PATH" ]; then
+              echo "ERROR: PROJECT_PATH does not exist on server: $PROJECT_PATH" >&2
+              exit 1
+            fi
+
+            cd "$PROJECT_PATH"
+            exec 9>"$PROJECT_PATH/.deploy.lock"
+            flock -w 120 9
+
+            STAGED_COMPOSE="$UPLOAD_DIR/$COMPOSE_SRC"
+            if [ ! -f "$STAGED_COMPOSE" ]; then
+              echo "ERROR: Staged compose file not found: $STAGED_COMPOSE" >&2
+              exit 1
+            fi
+
+            # Backup previous compose file
+            HAD_PREV_COMPOSE=0
+            if [ -f docker-compose.yml ]; then
+              cp -f docker-compose.yml docker-compose.yml.prev
+              HAD_PREV_COMPOSE=1
+            fi
+
+            # Backup previous .env and capture previous image value
+            PREV_IMAGE=""
+            HAD_PREV_DOTENV=0
+            if [ "$PERSIST_DOTENV" = "true" ]; then
+              if [ ! -f .env ]; then
+                echo "ERROR: Required .env file not found in $PROJECT_PATH" >&2
+                exit 1
+              fi
+              cp -f .env .env.prev
+              HAD_PREV_DOTENV=1
+              PREV_IMAGE="$(grep -E "^${IMAGE_ENV_VAR}=" .env | tail -n 1 | cut -d= -f2- || true)"
+            else
+              # Best-effort detect previous running image from first matching service container
+              FIRST_CID="$(docker compose ps -q $SERVICES 2>/dev/null | head -n 1 || true)"
+              if [ -n "$FIRST_CID" ]; then
+                PREV_IMAGE="$(docker inspect --format='{{.Config.Image}}' "$FIRST_CID" 2>/dev/null || true)"
+                if [ "$IMAGE_ENV_VAR" = "IMAGE_TAG" ] && [ -n "$PREV_IMAGE" ]; then
+                  PREV_IMAGE="${PREV_IMAGE##*:}"
+                fi
+              fi
+            fi
+
+            # Helper to atomically update key=value in .env
+            update_dotenv() {
+              local key="$1"
+              local val="$2"
+              local tmp_env
+              tmp_env="$(mktemp .env.tmp.XXXXXX)"
+              grep -v -E "^${key}=" .env > "$tmp_env" || true
+              printf '%s=%s\n' "$key" "$val" >> "$tmp_env"
+              mv -f "$tmp_env" .env
+            }
+
+            cp -f "$STAGED_COMPOSE" docker-compose.yml
+
+            printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USERNAME" --password-stdin
+
+            if [ "$PERSIST_DOTENV" = "true" ]; then
+              update_dotenv "$IMAGE_ENV_VAR" "$IMAGE_REF"
+              docker compose pull $SERVICES
+            else
+              export "${IMAGE_ENV_VAR}=${IMAGE_REF}"
+              docker compose pull $SERVICES
+            fi
+
+            rollback() {
+              echo "=== Deployment failed; capturing recent container logs ===" >&2
+              docker compose logs --tail=80 $SERVICES || true
+
+              echo "=== Rolling back to previous release ===" >&2
+              if [ "$HAD_PREV_COMPOSE" = "1" ] && [ -f docker-compose.yml.prev ]; then
+                cp -f docker-compose.yml.prev docker-compose.yml
+              fi
+              if [ "$PERSIST_DOTENV" = "true" ] && [ "$HAD_PREV_DOTENV" = "1" ] && [ -f .env.prev ]; then
+                cp -f .env.prev .env
+                docker compose up -d --no-build --remove-orphans $SERVICES || true
+              elif [ -n "$PREV_IMAGE" ]; then
+                export "${IMAGE_ENV_VAR}=${PREV_IMAGE}"
+                docker compose up -d --no-build --remove-orphans $SERVICES || true
+              else
+                echo "WARNING: No previous image recorded; manual intervention may be required." >&2
+              fi
+            }
+
+            if ! docker compose up -d --no-build --remove-orphans --wait --wait-timeout "$WAIT_TIMEOUT" $SERVICES; then
+              rollback
+              exit 1
+            fi
+
+            rm -f docker-compose.yml.prev .env.prev
+            docker image prune -f --filter "until=${PRUNE_UNTIL}" || true
+            docker compose ps $SERVICES
+
+      - name: Write deploy summary
+        if: always()
+        shell: bash
+        env:
+          ENV_NAME: ${{ inputs.environment_name }}
+          IMAGE_REF: ${{ inputs.image_ref }}
+          SERVICES: ${{ inputs.services }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### VM Deployment Summary"
+            echo "| Field | Value |"
+            echo "| :--- | :--- |"
+            echo "| Environment | \`${ENV_NAME}\` |"
+            echo "| Image | \`${IMAGE_REF}\` |"
+            echo "| Services | \`${SERVICES:-all}\` |"
+            echo "| Status | \`${JOB_STATUS}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"

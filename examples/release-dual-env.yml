@@ -1,0 +1,68 @@
+# Example caller workflow for a dual-environment (development + production) repository.
+# Retains 3 GHCR versions total (2 prod + 1 dev) so dev builds never delete active prod images.
+
+name: Release (Dual Environment)
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Target environment'
+        required: true
+        type: choice
+        default: development
+        options:
+          - development
+          - production
+      ref:
+        description: 'Git ref (branch, tag, or SHA) to release'
+        required: false
+        default: 'main'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.repository }}-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    permissions:
+      contents: read
+      packages: write
+    uses: holylight2024/cicd-templates/.github/workflows/reusable-docker-build.yml@v1
+    with:
+      ref: ${{ inputs.ref }}
+      environment_name: ${{ inputs.environment }}
+      image_name: my-app-name
+      tag_mode: dual-env
+
+  deploy:
+    needs: build
+    uses: holylight2024/cicd-templates/.github/workflows/reusable-vm-compose-deploy.yml@v1
+    with:
+      environment_name: ${{ inputs.environment }}
+      ref: ${{ inputs.ref }}
+      image_ref: ${{ needs.build.outputs.image_ref }}
+      image_env_var: IMAGE
+    secrets:
+      HOST: ${{ secrets.HOST }}
+      PORT: ${{ secrets.PORT }}
+      USERNAME: ${{ secrets.USERNAME }}
+      SSH_KEY: ${{ secrets.SSH_KEY }}
+      SSH_HOST_FINGERPRINT: ${{ secrets.SSH_HOST_FINGERPRINT }}
+      PROJECT_PATH: ${{ secrets.PROJECT_PATH }}
+      GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
+
+  cleanup:
+    needs: deploy
+    permissions:
+      packages: write
+    uses: holylight2024/cicd-templates/.github/workflows/reusable-ghcr-cleanup.yml@v1
+    with:
+      package_name: my-app-name
+      mode: dual-env
+      keep_prod: 2
+      keep_dev: 1
+      protect_digest: ${{ needs.build.outputs.image_digest }}

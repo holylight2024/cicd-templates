@@ -1,0 +1,177 @@
+name: Reusable GHCR Package Cleanup (Retain 3 Versions)
+
+on:
+  workflow_call:
+    inputs:
+      package_name:
+        description: 'GHCR container package name'
+        required: true
+        type: string
+      mode:
+        description: 'Retention mode: single-env (keep_total) or dual-env (keep_prod + keep_dev)'
+        required: false
+        type: string
+        default: 'single-env'
+      keep_total:
+        description: 'Versions to keep in single-env mode'
+        required: false
+        type: number
+        default: 3
+      keep_prod:
+        description: 'Prod versions to keep in dual-env mode'
+        required: false
+        type: number
+        default: 2
+      keep_dev:
+        description: 'Dev versions to keep in dual-env mode'
+        required: false
+        type: number
+        default: 1
+      protect_tag:
+        description: 'Optional tag that must not be deleted'
+        required: false
+        type: string
+        default: ''
+      protect_digest:
+        description: 'Optional digest (sha256:...) that must not be deleted'
+        required: false
+        type: string
+        default: ''
+      timeout_minutes:
+        description: 'Job timeout in minutes'
+        required: false
+        type: number
+        default: 5
+
+permissions:
+  packages: write
+
+jobs:
+  cleanup:
+    name: Prune GHCR (${{ inputs.package_name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    permissions:
+      packages: write
+
+    steps:
+      - name: Prune old GHCR package versions
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          PACKAGE_NAME: ${{ inputs.package_name }}
+          MODE: ${{ inputs.mode }}
+          KEEP_TOTAL: ${{ inputs.keep_total }}
+          KEEP_PROD: ${{ inputs.keep_prod }}
+          KEEP_DEV: ${{ inputs.keep_dev }}
+          PROTECT_TAG: ${{ inputs.protect_tag }}
+          PROTECT_DIGEST: ${{ inputs.protect_digest }}
+          OWNER_TYPE: ${{ github.event.repository.owner.type }}
+        with:
+          script: |
+            const packageName = process.env.PACKAGE_NAME;
+            const mode = process.env.MODE || 'single-env';
+            const keepTotal = Number(process.env.KEEP_TOTAL || 3);
+            const keepProd = Number(process.env.KEEP_PROD || 2);
+            const keepDev = Number(process.env.KEEP_DEV || 1);
+            const protectTag = (process.env.PROTECT_TAG || '').trim();
+            const protectDigest = (process.env.PROTECT_DIGEST || '').trim();
+            const isOrg = process.env.OWNER_TYPE === 'Organization';
+            const owner = context.repo.owner;
+
+            const listVersions = async () => {
+              if (isOrg) {
+                return github.paginate(
+                  github.rest.packages.getAllPackageVersionsForPackageOwnedByOrg,
+                  { package_type: 'container', package_name: packageName, org: owner, per_page: 100 }
+                );
+              }
+              return github.paginate(
+                github.rest.packages.getAllPackageVersionsForPackageOwnedByUser,
+                { package_type: 'container', package_name: packageName, username: owner, per_page: 100 }
+              );
+            };
+
+            const deleteVersion = async (versionId) => {
+              if (isOrg) {
+                await github.rest.packages.deletePackageVersionForOrg({
+                  package_type: 'container',
+                  package_name: packageName,
+                  org: owner,
+                  package_version_id: versionId,
+                });
+              } else {
+                await github.rest.packages.deletePackageVersionForUser({
+                  package_type: 'container',
+                  package_name: packageName,
+                  username: owner,
+                  package_version_id: versionId,
+                });
+              }
+            };
+
+            const versions = (await listVersions()).sort(
+              (a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime()
+            );
+
+            const keepIds = new Set();
+            const getTags = (v) => v.metadata?.container?.tags || [];
+
+            // Always protect buildcache, protectTag, and protectDigest
+            for (const v of versions) {
+              const tags = getTags(v);
+              if (
+                tags.includes('buildcache') ||
+                (protectTag && tags.includes(protectTag)) ||
+                (protectDigest && v.name === protectDigest)
+              ) {
+                keepIds.add(v.id);
+              }
+            }
+
+            if (mode === 'dual-env') {
+              let prodKept = 0;
+              let devKept = 0;
+              for (const v of versions) {
+                const tags = getTags(v);
+                if (tags.includes('buildcache')) continue;
+                const isProd = tags.some((t) => t.startsWith('prod-') || t === 'latest');
+                const isDev = tags.some((t) => t.startsWith('dev-'));
+                if (isProd && prodKept < keepProd) {
+                  keepIds.add(v.id);
+                  prodKept++;
+                } else if (isDev && devKept < keepDev) {
+                  keepIds.add(v.id);
+                  devKept++;
+                }
+              }
+            } else {
+              let kept = 0;
+              for (const v of versions) {
+                const tags = getTags(v);
+                if (tags.includes('buildcache') || tags.length === 0) continue;
+                if (kept < keepTotal) {
+                  keepIds.add(v.id);
+                  kept++;
+                }
+              }
+            }
+
+            let deleted = 0;
+            for (const v of versions) {
+              if (keepIds.has(v.id)) continue;
+              try {
+                await deleteVersion(v.id);
+                deleted++;
+                core.info(`Deleted version ${v.id} (${v.name}, tags=${JSON.stringify(getTags(v))})`);
+              } catch (err) {
+                core.warning(`Failed to delete version ${v.id}: ${err.message}`);
+              }
+            }
+
+            await core.summary
+              .addHeading(`GHCR Cleanup: ${packageName}`, 3)
+              .addTable([
+                [{ data: 'Mode', header: true }, { data: 'Total Found', header: true }, { data: 'Kept', header: true }, { data: 'Deleted', header: true }],
+                [mode, String(versions.length), String(keepIds.size), String(deleted)],
+              ])
+              .write();

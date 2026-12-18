@@ -1,0 +1,64 @@
+name: Validate Templates
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: validate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Validate Workflows & Security Invariants
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Validate YAML syntax and security invariants
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob, re, sys, yaml
+
+          files = sorted(
+              glob.glob(".github/workflows/*.yml")
+              + glob.glob(".github/dependabot.yml")
+              + glob.glob("examples/*.yml")
+          )
+          errors = []
+          for f in files:
+              with open(f, "r", encoding="utf-8") as fh:
+                  content = fh.read()
+              try:
+                  yaml.safe_load(content)
+              except Exception as e:
+                  errors.append(f"YAML parse error in {f}: {e}")
+                  continue
+
+              if f.startswith(".github/workflows/"):
+                  if f != ".github/workflows/ci.yml" and re.search(r"set\s+-[a-zA-Z]*x", content):
+                      errors.append(f"Shell xtrace flag forbidden in {f}")
+                  if "timeout-minutes:" not in content:
+                      errors.append(f"Missing timeout-minutes in {f}")
+                  for m in re.finditer(r"^\s*-?\s*uses:\s*([^\s#]+)", content, re.M):
+                      ref = m.group(1)
+                      if not ref.startswith("./") and not re.search(r"@[0-9a-f]{40}$", ref):
+                          errors.append(f"Unpinned action in {f}: {ref}")
+
+          print(f"Validated {len(files)} YAML files.")
+          if errors:
+              for e in errors:
+                  print("::error::" + e)
+              sys.exit(1)
+          PY

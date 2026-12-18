@@ -1,0 +1,204 @@
+name: Reusable Docker Build and Push (GHCR)
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: 'Git ref (branch, tag, or SHA) to check out and build'
+        required: false
+        type: string
+        default: 'main'
+      environment_name:
+        description: 'GitHub Environment name (e.g. production, development)'
+        required: false
+        type: string
+        default: 'production'
+      image_name:
+        description: 'GHCR package/image name (lowercase, without owner prefix)'
+        required: true
+        type: string
+      dockerfile:
+        description: 'Path to Dockerfile'
+        required: false
+        type: string
+        default: 'Dockerfile'
+      context:
+        description: 'Docker build context directory'
+        required: false
+        type: string
+        default: '.'
+      target:
+        description: 'Optional Dockerfile multi-stage target'
+        required: false
+        type: string
+        default: ''
+      tag_mode:
+        description: 'Tagging strategy: single-env (sha-<7>, latest) or dual-env (prod-sha-<7>+latest / <env>-sha-<7>)'
+        required: false
+        type: string
+        default: 'single-env'
+      registry_cache:
+        description: 'Also use GHCR :buildcache in addition to GitHub Actions cache'
+        required: false
+        type: boolean
+        default: false
+      build_args:
+        description: 'Optional multiline build-args passed to docker/build-push-action'
+        required: false
+        type: string
+        default: ''
+      timeout_minutes:
+        description: 'Job timeout in minutes'
+        required: false
+        type: number
+        default: 20
+    outputs:
+      image_tag:
+        description: 'Primary immutable image tag pushed to GHCR'
+        value: ${{ jobs.build.outputs.image_tag }}
+      image_digest:
+        description: 'Image manifest digest (sha256:...)'
+        value: ${{ jobs.build.outputs.image_digest }}
+      image_ref:
+        description: 'Full immutable digest reference (ghcr.io/<owner>/<image>@sha256:...)'
+        value: ${{ jobs.build.outputs.image_ref }}
+      image_tag_ref:
+        description: 'Full tagged reference (ghcr.io/<owner>/<image>:<tag>)'
+        value: ${{ jobs.build.outputs.image_tag_ref }}
+      resolved_sha:
+        description: 'Full 40-char commit SHA of the built ref'
+        value: ${{ jobs.build.outputs.resolved_sha }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build & Push (${{ inputs.image_name }})
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment_name }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image_tag: ${{ steps.meta.outputs.image_tag }}
+      image_digest: ${{ steps.push.outputs.digest }}
+      image_ref: ${{ steps.meta.outputs.image_base }}@${{ steps.push.outputs.digest }}
+      image_tag_ref: ${{ steps.meta.outputs.image_base }}:${{ steps.meta.outputs.image_tag }}
+      resolved_sha: ${{ steps.meta.outputs.resolved_sha }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Compute image metadata
+        id: meta
+        shell: bash
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+          IMAGE_NAME: ${{ inputs.image_name }}
+          TAG_MODE: ${{ inputs.tag_mode }}
+          ENV_NAME: ${{ inputs.environment_name }}
+          REGISTRY_CACHE: ${{ inputs.registry_cache }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$IMAGE_NAME" =~ ^[a-z0-9][a-z0-9._-]*$ ]]; then
+            echo "::error::Invalid image_name: $IMAGE_NAME"
+            exit 1
+          fi
+
+          OWNER_LC="$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
+          IMAGE_BASE="ghcr.io/${OWNER_LC}/${IMAGE_NAME}"
+          RESOLVED_SHA="$(git rev-parse HEAD)"
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+
+          if [[ "$TAG_MODE" == "dual-env" ]]; then
+            if [[ "$ENV_NAME" == "production" ]]; then
+              PRIMARY_TAG="prod-sha-${SHORT_SHA}"
+              TAGS="${IMAGE_BASE}:${PRIMARY_TAG}"$'\n'"${IMAGE_BASE}:latest"
+            else
+              ENV_PREFIX="$(printf '%s' "$ENV_NAME" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g')"
+              if [[ "$ENV_PREFIX" == "development" ]]; then
+                ENV_PREFIX="dev"
+              fi
+              PRIMARY_TAG="${ENV_PREFIX}-sha-${SHORT_SHA}"
+              TAGS="${IMAGE_BASE}:${PRIMARY_TAG}"
+            fi
+          elif [[ "$TAG_MODE" == "single-env" ]]; then
+            PRIMARY_TAG="sha-${SHORT_SHA}"
+            TAGS="${IMAGE_BASE}:${PRIMARY_TAG}"$'\n'"${IMAGE_BASE}:latest"
+          else
+            echo "::error::Unsupported tag_mode: $TAG_MODE (expected single-env or dual-env)"
+            exit 1
+          fi
+
+          CACHE_FROM="type=gha"
+          CACHE_TO="type=gha,mode=max"
+          if [[ "$REGISTRY_CACHE" == "true" ]]; then
+            CACHE_FROM="${CACHE_FROM}"$'\n'"type=registry,ref=${IMAGE_BASE}:buildcache"
+            CACHE_TO="${CACHE_TO}"$'\n'"type=registry,ref=${IMAGE_BASE}:buildcache,mode=max"
+          fi
+
+          {
+            echo "image_base=${IMAGE_BASE}"
+            echo "image_tag=${PRIMARY_TAG}"
+            echo "resolved_sha=${RESOLVED_SHA}"
+            echo "tags<<EOF"
+            echo "${TAGS}"
+            echo "EOF"
+            echo "cache_from<<EOF"
+            echo "${CACHE_FROM}"
+            echo "EOF"
+            echo "cache_to<<EOF"
+            echo "${CACHE_TO}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push Docker image
+        id: push
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.dockerfile }}
+          target: ${{ inputs.target }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          build-args: ${{ inputs.build_args }}
+          cache-from: ${{ steps.meta.outputs.cache_from }}
+          cache-to: ${{ steps.meta.outputs.cache_to }}
+          provenance: false
+
+      - name: Write build summary
+        shell: bash
+        env:
+          IMAGE_BASE: ${{ steps.meta.outputs.image_base }}
+          IMAGE_TAG: ${{ steps.meta.outputs.image_tag }}
+          IMAGE_DIGEST: ${{ steps.push.outputs.digest }}
+          RESOLVED_SHA: ${{ steps.meta.outputs.resolved_sha }}
+          ENV_NAME: ${{ inputs.environment_name }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Docker Build Summary"
+            echo "| Field | Value |"
+            echo "| :--- | :--- |"
+            echo "| Environment | \`${ENV_NAME}\` |"
+            echo "| Commit | \`${RESOLVED_SHA}\` |"
+            echo "| Tag | \`${IMAGE_BASE}:${IMAGE_TAG}\` |"
+            echo "| Digest | \`${IMAGE_DIGEST}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
