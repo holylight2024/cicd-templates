@@ -182,6 +182,7 @@ jobs:
           cache-from: ${{ steps.meta.outputs.cache_from }}
           cache-to: ${{ steps.meta.outputs.cache_to }}
           provenance: false
+          sbom: false
 
       - name: Write build summary
         shell: bash

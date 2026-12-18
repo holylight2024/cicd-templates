@@ -156,13 +156,29 @@ jobs:
               }
             }
 
+            // Determine the oldest timestamp among kept tagged versions so we never
+            // delete untagged child manifests (e.g. OCI index platform/attestation children)
+            // belonging to any kept image.
+            let oldestKeptMs = Date.now();
+            for (const v of versions) {
+              if (!keepIds.has(v.id)) continue;
+              const ts = new Date(v.updated_at).getTime();
+              if (ts < oldestKeptMs) oldestKeptMs = ts;
+            }
+            const untaggedSafeCutoffMs = oldestKeptMs - 5 * 60 * 1000;
+
             let deleted = 0;
             for (const v of versions) {
               if (keepIds.has(v.id)) continue;
+              const tags = getTags(v);
+              if (tags.length === 0 && new Date(v.updated_at).getTime() >= untaggedSafeCutoffMs) {
+                keepIds.add(v.id);
+                continue;
+              }
               try {
                 await deleteVersion(v.id);
                 deleted++;
-                core.info(`Deleted version ${v.id} (${v.name}, tags=${JSON.stringify(getTags(v))})`);
+                core.info(`Deleted version ${v.id} (${v.name}, tags=${JSON.stringify(tags)})`);
               } catch (err) {
                 core.warning(`Failed to delete version ${v.id}: ${err.message}`);
               }
