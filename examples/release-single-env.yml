@@ -45,7 +45,7 @@ jobs:
     secrets: inherit
 
   cleanup:
-    needs: deploy
+    needs: build
     permissions:
       packages: write
     uses: holylight2024/cicd-templates/.github/workflows/reusable-ghcr-cleanup.yml@v1
