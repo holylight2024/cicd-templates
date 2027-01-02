@@ -111,7 +111,7 @@ jobs:
           fi
 
       - name: Checkout compose file
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
           persist-credentials: false
@@ -129,7 +129,7 @@ jobs:
           strip_components: 0
 
       - name: Deploy with lock, health wait, failure logs, and automatic rollback
-        uses: appleboy/ssh-action@2ead5e36573f08b82fbfce1504f1a4b05a647c6f # v1.2.2
+        uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2 # v1.2.5
         env:
           PROJECT_PATH: ${{ secrets.PROJECT_PATH }}
           GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
